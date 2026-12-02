@@ -2,6 +2,43 @@
 
 Release history preserved from the project README. Historical entries describe the behavior of their release; see [compatibility and recovery](docs/compatibility.md) for current installation guidance.
 
+### Unreleased — Orchestrator and Executor dropdowns (opt-in)
+
+- A saved model can opt into Antigravity's native **Orchestrator Model** and **Executor Model** dropdowns with `nativeRoles` (`orchestrator`, `executor` or both), set under **Advanced settings** or in JSON. It is off by default (#75, #80).
+- With at least one opted-in model, the proxy adds those models' catalog IDs to the `orchestrator-model-roles` experiment flag in `/v1internal:listExperiments`, on the same route as the model catalog. Nothing else in the response changes, and an unexpected response passes through as is. Without an opted-in model the request is forwarded untouched and no identities are allocated.
+- Accounts that Google routes to AICode read experiment flags elsewhere, so the dropdowns do not list custom models there. The dropdowns have not yet been checked live on a Cloud Code-routed account.
+
+### Unreleased — Max reasoning effort
+
+- The model dialog's **Reasoning effort** offered `max`, but saving it failed validation. `max` is accepted now and sent as `reasoning_effort` to OpenAI-compatible providers. The compaction effort still stops at `xhigh` (#82).
+
+### Unreleased — IDE 2.9.0
+
+- `ide:check` and `ide:apply` recognize Antigravity IDE 2.9.0 (Linux build, commit `0218207…`). The hub still reads `CLOUD_CODE_URL` and the extension layout is unchanged, but the launcher's environment literal gained `AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP_ENV` and the vscode namespace alias is `l`, so the injection anchor is now selected from a layout table instead of one fixed string. A 2.9.0 build whose launcher does not match the inspected shape is still refused without changing files.
+- Verified with read-only preflight, apply, restore and the resulting hub environment on that Linux build. Live use then confirmed the native picker, model selection and a streamed chat reply.
+
+### Unreleased — Duplicate model names and inherited subagent models
+
+- A model name that appears more than once in `custom_models.json` no longer gets a second native picker identity. Only the first entry is active, and the model list says so for the others. A blank display name falls back to the provider model ID, then to the short model name (#76).
+- An inherited subagent whose request arrives on a different custom model keeps that model instead of being switched back to the parent's model. This lets separate Orchestrator and Executor endpoints work; an explicit subagent model still takes precedence (#77).
+
+### Unreleased — IDE 2.7.0
+
+- `ide:check` and `ide:apply` recognize Antigravity IDE 2.7.0 (macOS build, commit `71bedb45…`), which keeps the 2.6.0 extension layout, instead of reporting `UNSUPPORTED_IDE` (#59). It goes through the same `out/main.js` and hub launcher checks as 2.6.0, so a 2.7.0 build with different launcher code is still refused without changes. Each known release commit is now tied to its IDE version.
+
+### Unreleased — Restore data outside the installation
+
+- The standalone installer keeps its restore data (manifest and original backup) in a per-user directory instead of `resources/.antigravity-model-patch`: `%LOCALAPPDATA%antigravity-add-model`, `~/Library/Application Support/antigravity-add-model` or `~/.local/state/antigravity-add-model`. The copy inside the installation pushed vendor paths past the 260-character Windows limit, and the Antigravity updater then failed with "Could not close Antigravity" (#66).
+- Restore data left inside the installation by 2.0.x is still read. The next deployment moves it out, and a restore removes it.
+- A successful restore removes the restore data, and a deployment keeps only the backup of the installed version. After an app update, the restore data of the replaced version no longer makes `update:check` refuse; a change to the same version is still refused.
+
+### Unreleased — Standalone 2.32 to 2.35 startup layout
+
+- Recognize the standalone launcher's shared `lsDefaults.baseLsArgs` layout instead of rejecting its spread arguments with `UNSUPPORTED_RUNTIME`. Inspect the imported module without evaluating vendor code; retain rejection of unknown spreads, endpoint overrides and altered defaults.
+- Redirect only local startup arguments, leaving `lsDefaults.js` unchanged for WSL and other launchers. Preserve environment-based CSRF and stdin host-bridge authentication, with regression coverage for the new layout and existing inline-endpoint releases.
+- Verify read-only preflight against Windows 2.35.2 and deployment/reapplication/restoration on a separate copy of its real archive. After installation, the tester reported successful native UI use and tool execution without observed errors; the exact model and per-tool results were not recorded. See [compatibility and validation scope](docs/compatibility.md#standalone-2352-shared-language-server-defaults).
+- The same checks accept the first variant of this layout in 2.32 and 2.33, where `baseLsArgs` receives four options and lists `--csrf_token` as two plain entries. Fixtures cover both variants; the 2.32/2.33 variant was confirmed on real installations with an earlier adapter (#57). Fixes the `spread arguments are not a recognized startup layout` refusal reported for 2.32 to 2.35 (#56, #62, #63, #64, #65).
+
 ### Unreleased — Local hardening
 
 - Text attachments are resolved with the same local file URL check as the request translators. File URLs that name another host are rejected in both places.

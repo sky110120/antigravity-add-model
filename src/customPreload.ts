@@ -11,6 +11,7 @@ interface CustomModelEntry {
   externalModelName: string;
   apiFormat?: string;
   enabled?: boolean;
+  nativeRoles?: ('orchestrator' | 'executor')[];
   allowUnauthorized?: boolean;
   encrypted?: boolean;
   [key: string]: unknown;
@@ -239,6 +240,12 @@ function initCustomPreload(): void {
     'Endpoint path': '端点路径',
     'TLS certificates': 'TLS 证书验证',
     'Model state': '模型状态',
+    'Orchestrator / Executor dropdowns': '编排器 / 执行器下拉菜单',
+    'Off (default)': '关闭 (默认)',
+    'Orchestrator only': '仅编排器 (Orchestrator)',
+    'Executor only': '仅执行器 (Executor)',
+    'Orchestrator and Executor': '编排器与执行器',
+    'Optional opt-in to advertise this model in the native Orchestrator Model and/or Executor Model dropdowns on CCPA-routed accounts. Accounts routed to AICode do not list custom models in those dropdowns.': '可选项：在 CCPA 路由账号的原生 Orchestrator Model 和/或 Executor Model 下拉列表中显示此模型。路由至 AICode 的账号不会在这些下拉列表中列出自定义模型。',
     'Fallback model configuration names (comma separated)': '回退模型配置名称 (逗号分隔)',
     'Custom headers (JSON)': '自定义请求头 (JSON)',
     'Additional request fields (JSON)': '附加请求字段 (JSON)',
@@ -1929,6 +1936,36 @@ function initCustomPreload(): void {
         ],
         String(existing?.enabled !== false),
       );
+      const initialNativeRoles = Array.isArray(existing?.nativeRoles) ? existing.nativeRoles : [];
+      const initialHasOrch = initialNativeRoles.includes('orchestrator');
+      const initialHasExec = initialNativeRoles.includes('executor');
+      const nativeRoles = selectField(
+        advancedGrid,
+        'Orchestrator / Executor dropdowns',
+        'agy-native-roles',
+        [
+          ['', 'Off (default)'],
+          ['orchestrator', 'Orchestrator only'],
+          ['executor', 'Executor only'],
+          ['orchestrator,executor', 'Orchestrator and Executor'],
+        ],
+        initialHasOrch && initialHasExec
+          ? 'orchestrator,executor'
+          : initialHasOrch
+            ? 'orchestrator'
+            : initialHasExec
+              ? 'executor'
+              : '',
+      );
+      advancedGrid.append(
+        element(
+          'p',
+          'agy-muted',
+          t(
+            'Optional opt-in to advertise this model in the native Orchestrator Model and/or Executor Model dropdowns on CCPA-routed accounts. Accounts routed to AICode do not list custom models in those dropdowns.',
+          ),
+        ),
+      );
       advanced.append(advancedGrid);
       const fallbacks = field(
         advanced,
@@ -2065,6 +2102,9 @@ function initCustomPreload(): void {
           displayName: title || id.trim(),
           description: description.value.trim(),
           enabled: enabled.value === 'true',
+          nativeRoles: nativeRoles.value
+            ? (nativeRoles.value.split(',') as ('orchestrator' | 'executor')[])
+            : undefined,
           apiFormat: apiFormat.value,
           googleAccounts: provider.value === 'google-cloudcode' ? readAccounts() : undefined,
           googleProject: provider.value === 'google-cloudcode' ? googleProject.value.trim() || undefined : undefined,

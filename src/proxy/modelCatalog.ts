@@ -30,6 +30,18 @@ export function matchesModelSlug(model: CatalogIdentity, value: string, models: 
   return id === localModelSlug(model) || id === catalogModelSlug(model, models);
 }
 
+export function fallbackModelDisplayName(model: CatalogIdentity): string {
+  const display = typeof model.displayName === 'string' ? model.displayName.trim() : '';
+  if (display) return display;
+  const external = typeof model.externalModelName === 'string' ? model.externalModelName.trim() : '';
+  if (external) return external;
+  return (
+    String(model.name || '')
+      .replace(/^models\//, '')
+      .trim() || String(model.name || '')
+  );
+}
+
 /** The native IDE resolves sorted options by label, so display labels must also be unique. */
 export function catalogDisplayNames(models: CatalogIdentity[], upstream: unknown = {}): Map<string, string> {
   const used = new Set<string>();
@@ -44,12 +56,12 @@ export function catalogDisplayNames(models: CatalogIdentity[], upstream: unknown
   }
   const counts = new Map<string, number>();
   for (const model of models) {
-    const label = model.displayName || model.name;
+    const label = fallbackModelDisplayName(model);
     counts.set(label, (counts.get(label) || 0) + 1);
   }
   const labels = new Map<string, string>();
   for (const model of [...models].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
-    const base = model.displayName || model.name;
+    const base = fallbackModelDisplayName(model);
     let label = base;
     if (counts.get(base)! > 1 || used.has(label)) label = `${base} (${model.name.replace(/^models\//, '')})`;
     let suffix = 2;
@@ -67,6 +79,94 @@ export interface CatalogEntry {
   model?: CatalogIdentity & {
     reasoningEffort?: string;
     copyFrom?: string;
+  };
+}
+
+export type NativeModelRole = 'orchestrator' | 'executor';
+
+export interface OrchestratorRoleIds {
+  orchestrators: string[];
+  executors: string[];
+}
+
+/**
+ * Append opted-in custom catalog IDs to the `orchestrator-model-roles` flag in a
+ * Cloud Code `ListExperimentsResponse` without touching any other flag or order.
+ */
+export function mergeOrchestratorModelRoles(
+  upstream: unknown,
+  roles: OrchestratorRoleIds,
+): { changed: boolean; payload: unknown } {
+  if (!roles.orchestrators.length && !roles.executors.length) return { changed: false, payload: upstream };
+  if (!upstream || typeof upstream !== 'object' || Array.isArray(upstream)) {
+    return { changed: false, payload: upstream };
+  }
+  const root = upstream as Record<string, unknown>;
+  if (!Array.isArray(root.flags)) return { changed: false, payload: upstream };
+
+  const flagIndex = root.flags.findIndex(
+    (entry) =>
+      Boolean(entry) &&
+      typeof entry === 'object' &&
+      !Array.isArray(entry) &&
+      (entry as Record<string, unknown>).name === 'orchestrator-model-roles',
+  );
+  if (flagIndex < 0) return { changed: false, payload: upstream };
+
+  const flag = root.flags[flagIndex] as Record<string, unknown>;
+  const valueKey =
+    typeof flag.stringValue === 'string'
+      ? 'stringValue'
+      : typeof flag.string_value === 'string'
+        ? 'string_value'
+        : null;
+  if (!valueKey) return { changed: false, payload: upstream };
+
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(flag[valueKey] as string);
+  } catch {
+    return { changed: false, payload: upstream };
+  }
+  if (!decoded || typeof decoded !== 'object' || Array.isArray(decoded)) {
+    return { changed: false, payload: upstream };
+  }
+  const roleMap = decoded as Record<string, unknown>;
+  if (!Array.isArray(roleMap.orchestrators) || !Array.isArray(roleMap.executors)) {
+    return { changed: false, payload: upstream };
+  }
+
+  const appendUnique = (existing: unknown[], additions: string[]) => {
+    const seen = new Set(existing);
+    const next = [...existing];
+    let added = false;
+    for (const id of additions) {
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      next.push(id);
+      added = true;
+    }
+    return { next, added };
+  };
+
+  const orchestrators = appendUnique(roleMap.orchestrators, roles.orchestrators);
+  const executors = appendUnique(roleMap.executors, roles.executors);
+  if (!orchestrators.added && !executors.added) return { changed: false, payload: upstream };
+
+  const updatedFlag = {
+    ...flag,
+    [valueKey]: JSON.stringify({
+      ...roleMap,
+      orchestrators: orchestrators.next,
+      executors: executors.next,
+    }),
+  };
+  return {
+    changed: true,
+    payload: {
+      ...root,
+      flags: root.flags.map((entry, index) => (index === flagIndex ? updatedFlag : entry)),
+    },
   };
 }
 
