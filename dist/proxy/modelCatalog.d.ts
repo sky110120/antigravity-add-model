@@ -34,6 +34,33 @@ export declare function mergeOrchestratorModelRoles(upstream: unknown, roles: Or
     changed: boolean;
     payload: unknown;
 };
+export interface EffortGroupableModel extends CatalogIdentity {
+    reasoningEffort?: string;
+    copyFrom?: string;
+}
+export interface EffortVariantGroup<T> {
+    baseDisplayName: string;
+    baseSlug: string;
+    variants: {
+        effort: string;
+        effortDisplayName: string;
+        variantSlug: string;
+        item: T;
+        model: EffortGroupableModel;
+        fallbackLabel: string;
+        nameBase: string;
+    }[];
+}
+/**
+ * Resolve grouped effort-variant slug aliases (`variantSlug` and default `baseSlug`) purely from
+ * the local configured model list so request matching matches catalog emission regardless of upstream state.
+ */
+export declare function resolveGroupedCatalogVariants<T extends EffortGroupableModel>(models: T[]): Map<string, T>;
+/**
+ * Legacy fallback slugs when a prior session cached double-prefixed `custom-custom-*` IDs
+ * generated from `models/custom/...`.
+ */
+export declare function legacyDoubleCustomSlugs(model: EffortGroupableModel): string[];
 /** Preserve native metadata while advertising only configured custom models in every response shape. */
 export declare function mergeCloudCodeCatalog(upstream: unknown, entries: CatalogEntry[]): Record<string, unknown>;
 //# sourceMappingURL=modelCatalog.d.ts.map

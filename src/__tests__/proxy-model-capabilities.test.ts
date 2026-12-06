@@ -480,4 +480,146 @@ describe('IDE Cloud Code catalog and picker groups', () => {
     expect(topLevelIds).toContain('custom-claude-sonnet-4-6-low');
     expect(topLevelIds).not.toContain('custom-claude-sonnet-4-6');
   });
+
+  it('keeps single-prefix grouped slugs and routes requests when display labels collide with native models', async () => {
+    const captured: { model: string; reasoning_effort: string }[] = [];
+    const upstream = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      captured.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }] }));
+    });
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+    let proxy: http.Server | undefined;
+    try {
+      const models = [
+        { effort: 'low', label: 'Low' },
+        { effort: 'medium', label: 'Medium' },
+        { effort: 'high', label: 'High' },
+      ].map(({ effort, label }) => ({
+        name: `models/custom/claude-sonnet-5-5-${effort}`,
+        displayName: `Claude Sonnet 5.5 (${label})`,
+        description: 'Local ECPA',
+        provider: 'custom',
+        apiFormat: 'openai',
+        apiKey: '',
+        apiUrl: `http://127.0.0.1:${(upstream.address() as { port: number }).port}/v1`,
+        externalModelName: `claude-sonnet-5-5-${effort}`,
+        reasoningEffort: effort,
+        maxRetries: 0,
+      }));
+      const nativeCatalog = {
+        models: {
+          'claude-sonnet-5-5-low': { displayName: 'Claude Sonnet 5.5 (Low)', model: 'MODEL_PLACEHOLDER_M403' },
+          'claude-sonnet-5-5-medium': { displayName: 'Claude Sonnet 5.5 (Medium)', model: 'MODEL_PLACEHOLDER_M404' },
+          'claude-sonnet-5-5-high': { displayName: 'Claude Sonnet 5.5 (High)', model: 'MODEL_PLACEHOLDER_M405' },
+        },
+        groupedModels: {
+          'claude-sonnet-5-5': {
+            displayName: 'Claude Sonnet 5.5',
+            supportedThinkingLevels: [
+              { thinkingSuffix: 'low', thinkingDisplayName: 'Low' },
+              { thinkingSuffix: 'medium', thinkingDisplayName: 'Medium' },
+              { thinkingSuffix: 'high', thinkingDisplayName: 'High' },
+            ],
+          },
+        },
+      };
+      let handler: http.RequestListener | undefined;
+      const catalog = requestModels(
+        '/v1internal:fetchAvailableModels',
+        nativeCatalog,
+        undefined,
+        {},
+        {
+          models,
+          captureHandler: (value) => {
+            handler = value;
+          },
+        },
+      );
+      proxy = http.createServer(handler!);
+      await new Promise<void>((resolve) => proxy!.listen(0, '127.0.0.1', resolve));
+
+      // Must emit single-prefix custom-claude-sonnet-5-5-* (never custom-custom-*) and distinct labels.
+      expect(catalog.models['custom-custom-claude-sonnet-5-5-low']).toBeUndefined();
+      expect(catalog.models['custom-claude-sonnet-5-5-low']).toBeDefined();
+      expect(catalog.models['custom-claude-sonnet-5-5-low'].displayName).toBe('Claude Sonnet 5.5 (Custom) (low)');
+      const group = (catalog.groupedModels as any)['custom-claude-sonnet-5-5'];
+      expect(group).toBeDefined();
+      expect(group.displayName).toBe('Claude Sonnet 5.5 (Custom)');
+      const customSort = (catalog.agentModelSorts as any[]).find((s) => s.displayName === 'Custom models');
+      expect(customSort.groups[0].modelIds).toEqual([
+        'custom-claude-sonnet-5-5-high',
+        'custom-claude-sonnet-5-5-medium',
+        'custom-claude-sonnet-5-5-low',
+      ]);
+
+      const port = (proxy.address() as { port: number }).port;
+      for (const requested of [
+        'custom-claude-sonnet-5-5-low',
+        'custom-claude-sonnet-5-5',
+        'custom-custom-claude-sonnet-5-5-low',
+      ]) {
+        const response = await fetch(`http://127.0.0.1:${port}/v1internal:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: requested,
+            request: { contents: [{ role: 'user', parts: [{ text: 'Reply OK' }] }] },
+          }),
+        });
+        expect(response.status).toBe(200);
+        expect(await response.text()).toContain('OK');
+      }
+      expect(captured.map((item) => item.model)).toEqual([
+        'claude-sonnet-5-5-low',
+        'claude-sonnet-5-5-high',
+        'claude-sonnet-5-5-low',
+      ]);
+      expect(captured.map((item) => item.reasoning_effort)).toEqual(['low', 'high', 'low']);
+    } finally {
+      for (const server of [proxy, upstream])
+        if (server) {
+          server.closeAllConnections();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+    }
+  });
+
+  it('splits two custom providers sharing the same display base name into distinct groups', () => {
+    const mk = (prefix: string) =>
+      ['low', 'high'].map((effort) => ({
+        name: `models/${prefix}/claude-sonnet-5-5-${effort}`,
+        displayName: `Claude Sonnet 5.5 (${effort})`,
+        description: prefix,
+        provider: 'openai',
+        apiFormat: 'openai',
+        apiKey: '',
+        apiUrl: 'http://127.0.0.1:8000/v1',
+        externalModelName: `claude-sonnet-5-5-${effort}`,
+        reasoningEffort: effort,
+        maxRetries: 0,
+      }));
+    const models = [...mk('ecpa'), ...mk('openrouter')];
+    const catalog = requestModels(
+      '/v1internal:fetchAvailableModels',
+      { models: {} },
+      undefined,
+      {},
+      {
+        models,
+        captureHandler: () => {},
+      },
+    );
+    const customGroups = Object.entries(catalog.groupedModels as Record<string, any>).filter(([id]) =>
+      id.startsWith('custom-'),
+    );
+    expect(customGroups).toHaveLength(2);
+    expect(new Set(customGroups.map(([, g]) => g.displayName)).size).toBe(2);
+    const customSort = (catalog.agentModelSorts as any[]).find((s) => s.displayName === 'Custom models');
+    expect(customSort.groups[0].modelIds).toHaveLength(4);
+    expect(new Set(customSort.groups[0].modelIds).size).toBe(4);
+  });
 });

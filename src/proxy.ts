@@ -138,10 +138,11 @@ import {
   catalogModelSlug,
   catalogDisplayNames,
   fallbackModelDisplayName,
+  legacyDoubleCustomSlugs,
   localModelSlug,
   mergeCloudCodeCatalog,
   mergeOrchestratorModelRoles,
-  slugPart,
+  resolveGroupedCatalogVariants,
   type OrchestratorRoleIds,
 } from './proxy/modelCatalog';
 import { allocateModelIdentities, ModelIdentity } from './modelIdentity';
@@ -223,6 +224,7 @@ function modelIdentities(models: CustomModel[], upstream?: unknown): Map<string,
 
 function matchCustomModel(models: CustomModel[], ...selectors: unknown[]): CustomModel | undefined {
   const identities = modelIdentities(models);
+  const groupedVariants = resolveGroupedCatalogVariants(models);
   // Named aliases remain available even when the finite native enum pool is exhausted.
   for (const selector of selectors) {
     if (typeof selector !== 'string') continue;
@@ -233,18 +235,11 @@ function matchCustomModel(models: CustomModel[], ...selectors: unknown[]): Custo
       (model) => identities.get(model.name)?.catalogId === clean || localModelSlug(model) === clean,
     );
     if (named) return named;
-    const variantMatch = models.find((model) => {
-      const match =
-        (model.displayName || '').match(/^(.*?)\s*\((low|medium|high|xhigh|minimal|none)\)$/i) ||
-        (model.name || '').match(/^(.*?)-(low|medium|high|xhigh)$/i);
-      const base = match ? match[1].trim() : model.externalModelName || '';
-      const effort = (model.reasoningEffort || (match ? match[2] : '')).toLowerCase();
-      const baseSlug = 'custom-' + slugPart(base);
-      if (clean === `${baseSlug}-${effort}`) return true;
-      if (clean === baseSlug && (effort === 'high' || !effort)) return true;
-      return false;
-    });
-    if (variantMatch) return variantMatch;
+    const grouped = groupedVariants.get(clean);
+    if (grouped) return grouped;
+    // Accept legacy double-prefixed slugs (`custom-custom-*`) cached by prior sessions only when unambiguous.
+    const legacyDouble = models.filter((model) => legacyDoubleCustomSlugs(model).includes(clean));
+    if (legacyDouble.length === 1) return legacyDouble[0];
   }
   return models.find((model) => {
     const identity = identities.get(model.name);

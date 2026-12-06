@@ -170,6 +170,217 @@ export function mergeOrchestratorModelRoles(
   };
 }
 
+const EFFORT_LABEL_RE = /^(.*?)\s*\((low|medium|high|xhigh|minimal|none|max)\)$/i;
+const EFFORT_NAME_RE = /^(.*?)-(low|medium|high|xhigh|minimal|none|max)$/i;
+
+export interface EffortGroupableModel extends CatalogIdentity {
+  reasoningEffort?: string;
+  copyFrom?: string;
+}
+
+interface ParsedEffortVariant<T> {
+  item: T;
+  model: EffortGroupableModel;
+  effort: string;
+  effortDisplayName: string;
+  rawBaseName: string;
+  fallbackLabel: string;
+  nameBase: string;
+  preferredBaseSlug: string;
+}
+
+export interface EffortVariantGroup<T> {
+  baseDisplayName: string;
+  baseSlug: string;
+  variants: {
+    effort: string;
+    effortDisplayName: string;
+    variantSlug: string;
+    item: T;
+    model: EffortGroupableModel;
+    fallbackLabel: string;
+    nameBase: string;
+  }[];
+}
+
+function formatEffortDisplayName(effort: string): string {
+  if (effort === 'xhigh') return 'XHigh';
+  if (effort === 'minimal') return 'Minimal';
+  if (effort === 'max') return 'Max';
+  return effort.charAt(0).toUpperCase() + effort.slice(1);
+}
+
+function stripCustomModelPathPrefix(value: string): string {
+  return value.replace(/^(?:models\/)?(?:custom\/)?/i, '');
+}
+
+function parseEffortVariant<T>(
+  item: T,
+  model: EffortGroupableModel | undefined,
+  fallbackLabel = '',
+): ParsedEffortVariant<T> | undefined {
+  const effectiveModel: EffortGroupableModel = model || { name: fallbackLabel, displayName: fallbackLabel };
+  const rawDisplay =
+    (typeof effectiveModel.displayName === 'string' ? effectiveModel.displayName.trim() : '') || fallbackLabel;
+  const labelMatch = rawDisplay.match(EFFORT_LABEL_RE);
+  const cleanName = stripCustomModelPathPrefix(effectiveModel.name || '');
+  const nameMatch = cleanName.match(EFFORT_NAME_RE);
+  const effort = (
+    (typeof effectiveModel.reasoningEffort === 'string' ? effectiveModel.reasoningEffort.trim() : '') ||
+    labelMatch?.[2] ||
+    nameMatch?.[2] ||
+    ''
+  ).toLowerCase();
+  const rawBaseName = labelMatch
+    ? labelMatch[1].trim()
+    : nameMatch
+      ? nameMatch[1].trim()
+      : (typeof effectiveModel.externalModelName === 'string' ? effectiveModel.externalModelName : '').trim();
+  if (!effort || !rawBaseName) return undefined;
+  const baseSlug = 'custom-' + (slugPart(stripCustomModelPathPrefix(rawBaseName)) || 'model');
+  return {
+    item,
+    model: effectiveModel,
+    effort,
+    effortDisplayName: formatEffortDisplayName(effort),
+    rawBaseName,
+    fallbackLabel,
+    nameBase: nameMatch ? nameMatch[1].trim() : cleanName,
+    preferredBaseSlug: baseSlug,
+  };
+}
+
+function groupEffortVariants<T>(parsed: ParsedEffortVariant<T>[]): EffortVariantGroup<T>[] {
+  const byPreferred = new Map<string, ParsedEffortVariant<T>[]>();
+  for (const variant of parsed) {
+    const bucket = byPreferred.get(variant.preferredBaseSlug);
+    if (bucket) bucket.push(variant);
+    else byPreferred.set(variant.preferredBaseSlug, [variant]);
+  }
+
+  const usedSlugs = new Set<string>();
+  const groups: EffortVariantGroup<T>[] = [];
+
+  const finalizeBucket = (baseSlug: string, variants: ParsedEffortVariant<T>[]) => {
+    if (variants.length < 2) return;
+    usedSlugs.add(baseSlug);
+    groups.push({
+      baseDisplayName: variants[0].rawBaseName,
+      baseSlug,
+      variants: variants.map((v) => ({
+        effort: v.effort,
+        effortDisplayName: v.effortDisplayName,
+        variantSlug: `${baseSlug}-${v.effort}`,
+        item: v.item,
+        model: v.model,
+        fallbackLabel: v.fallbackLabel,
+        nameBase: v.nameBase,
+      })),
+    });
+  };
+
+  for (const [preferredBaseSlug, bucket] of byPreferred) {
+    const efforts = new Set<string>();
+    let hasDuplicateEffort = false;
+    for (const v of bucket) {
+      if (efforts.has(v.effort)) {
+        hasDuplicateEffort = true;
+        break;
+      }
+      efforts.add(v.effort);
+    }
+    if (!hasDuplicateEffort) {
+      if (bucket.length >= 2 && !usedSlugs.has(preferredBaseSlug)) {
+        finalizeBucket(preferredBaseSlug, bucket);
+        continue;
+      }
+    }
+
+    // Multiple distinct providers/models share the same display base name; split deterministically by model.name base.
+    const subBuckets = new Map<string, ParsedEffortVariant<T>[]>();
+    for (const v of bucket) {
+      const key = v.nameBase || v.model.name || preferredBaseSlug;
+      const list = subBuckets.get(key);
+      if (list) list.push(v);
+      else subBuckets.set(key, [v]);
+    }
+    const orderedKeys = [...subBuckets.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const key of orderedKeys) {
+      const sub = subBuckets.get(key)!;
+      if (sub.length < 2) continue;
+      let slug = preferredBaseSlug;
+      if (usedSlugs.has(slug)) {
+        const namedSlug = 'custom-' + (slugPart(key) || 'model');
+        slug = usedSlugs.has(namedSlug) ? preferredBaseSlug : namedSlug;
+      }
+      let suffix = 2;
+      while (usedSlugs.has(slug)) slug = `${preferredBaseSlug}-${suffix++}`;
+      finalizeBucket(slug, sub);
+    }
+  }
+
+  return groups;
+}
+
+/**
+ * Resolve grouped effort-variant slug aliases (`variantSlug` and default `baseSlug`) purely from
+ * the local configured model list so request matching matches catalog emission regardless of upstream state.
+ */
+export function resolveGroupedCatalogVariants<T extends EffortGroupableModel>(models: T[]): Map<string, T> {
+  const parsed: ParsedEffortVariant<T>[] = [];
+  for (const model of models) {
+    const item = parseEffortVariant(model, model, model.displayName || '');
+    if (item) parsed.push(item);
+  }
+  const activeGroups = groupEffortVariants(parsed);
+  const aliases = new Map<string, T>();
+  for (const group of activeGroups) {
+    const defaultVariant =
+      group.variants.find((v) => v.effort === 'high') ||
+      group.variants.find((v) => v.effort === 'medium') ||
+      group.variants[0];
+    aliases.set(group.baseSlug, defaultVariant.item);
+    for (const v of group.variants) {
+      aliases.set(v.variantSlug, v.item);
+    }
+  }
+  return aliases;
+}
+
+/**
+ * Legacy fallback slugs when a prior session cached double-prefixed `custom-custom-*` IDs
+ * generated from `models/custom/...`.
+ */
+export function legacyDoubleCustomSlugs(model: EffortGroupableModel): string[] {
+  const name = (model.name || '').trim();
+  if (!/^models\/custom\//i.test(name)) return [];
+  const fullSlug = 'custom-' + slugPart(name);
+  const match = name.replace(/^models\//i, '').match(EFFORT_NAME_RE);
+  if (!match) return [fullSlug];
+  const effort = (model.reasoningEffort || match[2] || '').toLowerCase();
+  const baseSlug = 'custom-' + slugPart(match[1]);
+  return effort === 'high' || !effort
+    ? [fullSlug, `${baseSlug}-${effort}`, baseSlug]
+    : [fullSlug, `${baseSlug}-${effort}`];
+}
+
+function collectUsedDisplayLabels(upstream: unknown): Set<string> {
+  const used = new Set<string>();
+  if (!upstream || typeof upstream !== 'object') return used;
+  const root = upstream as Record<string, unknown>;
+  for (const key of ['models', 'availableModels', 'available_models', 'groupedModels', 'grouped_models']) {
+    const collection = root[key];
+    if (!collection || typeof collection !== 'object') continue;
+    const entries = Array.isArray(collection) ? collection : Object.values(collection);
+    for (const entry of entries) {
+      if (entry && typeof entry === 'object' && typeof (entry as Record<string, unknown>).displayName === 'string') {
+        used.add((entry as Record<string, unknown>).displayName as string);
+      }
+    }
+  }
+  return used;
+}
+
 /** Preserve native metadata while advertising only configured custom models in every response shape. */
 export function mergeCloudCodeCatalog(upstream: unknown, entries: CatalogEntry[]): Record<string, unknown> {
   const result: Record<string, unknown> =
@@ -177,63 +388,32 @@ export function mergeCloudCodeCatalog(upstream: unknown, entries: CatalogEntry[]
       ? { ...(upstream as Record<string, unknown>) }
       : {};
 
-  // Detect and group reasoning effort variants (e.g. low, medium, high)
-  const groupCandidates = new Map<
-    string,
-    {
-      baseDisplayName: string;
-      baseSlug: string;
-      variants: { effort: string; effortDisplayName: string; variantSlug: string; entry: CatalogEntry }[];
-    }
-  >();
-  const entryGroupMap = new Map<CatalogEntry, { baseSlug: string; variantSlug: string }>();
-
+  const parsedVariants: ParsedEffortVariant<CatalogEntry>[] = [];
   for (const entry of entries) {
-    const disp =
+    const fallbackLabel =
       (typeof entry.mapEntry?.displayName === 'string' ? entry.mapEntry.displayName : '') ||
       (typeof entry.listEntry?.displayName === 'string' ? entry.listEntry.displayName : '') ||
       entry.model?.displayName ||
       '';
-    const effortMatch =
-      disp.match(/^(.*?)\s*\((low|medium|high|xhigh|minimal|none)\)$/i) ||
-      (entry.model?.name || '').match(/^(.*?)-(low|medium|high|xhigh)$/i);
-    const effort = (entry.model?.reasoningEffort || (effortMatch ? effortMatch[2] : '')).toLowerCase();
-    const baseName = effortMatch ? effortMatch[1].trim() : entry.model?.externalModelName || '';
+    const parsed = parseEffortVariant(entry, entry.model, fallbackLabel);
+    if (parsed) parsedVariants.push(parsed);
+  }
 
-    if (effort && baseName) {
-      const baseSlug = 'custom-' + slugPart(baseName);
-      const variantSlug = `${baseSlug}-${effort}`;
-      const effortDisplayName =
-        effort === 'xhigh'
-          ? 'XHigh'
-          : effort === 'minimal'
-            ? 'Minimal'
-            : effort === 'max'
-              ? 'Max'
-              : effort.charAt(0).toUpperCase() + effort.slice(1);
-      if (!groupCandidates.has(baseSlug)) {
-        groupCandidates.set(baseSlug, { baseDisplayName: baseName, baseSlug, variants: [] });
-      }
-      groupCandidates.get(baseSlug)!.variants.push({ effort, effortDisplayName, variantSlug, entry });
+  const activeGroupsList = groupEffortVariants(parsedVariants);
+  const entryGroupMap = new Map<CatalogEntry, { baseSlug: string; variantSlug: string }>();
+  for (const group of activeGroupsList) {
+    for (const v of group.variants) {
+      entryGroupMap.set(v.item, { baseSlug: group.baseSlug, variantSlug: v.variantSlug });
     }
   }
 
-  // Only form a group if there are at least 2 variants
-  const activeGroups = new Map<
-    string,
-    {
-      baseDisplayName: string;
-      baseSlug: string;
-      variants: { effort: string; effortDisplayName: string; variantSlug: string; entry: CatalogEntry }[];
-    }
-  >();
-  for (const [baseSlug, group] of groupCandidates) {
-    if (group.variants.length >= 2) {
-      activeGroups.set(baseSlug, group);
-      for (const v of group.variants) {
-        entryGroupMap.set(v.entry, { baseSlug, variantSlug: v.variantSlug });
-      }
-    }
+  const usedGroupLabels = collectUsedDisplayLabels(upstream);
+  for (const entry of entries) {
+    if (entryGroupMap.has(entry)) continue;
+    const label =
+      (typeof entry.mapEntry?.displayName === 'string' ? entry.mapEntry.displayName : '') ||
+      (typeof entry.listEntry?.displayName === 'string' ? entry.listEntry.displayName : '');
+    if (label) usedGroupLabels.add(label);
   }
 
   // Build extra grouped_models and top-level IDs
@@ -241,7 +421,29 @@ export function mergeCloudCodeCatalog(upstream: unknown, entries: CatalogEntry[]
   const extraEntries: CatalogEntry[] = [];
   const topLevelIds: string[] = [];
 
-  for (const [baseSlug, group] of activeGroups) {
+  for (const group of activeGroupsList) {
+    const baseSlug = group.baseSlug;
+    const rawBaseName = group.baseDisplayName;
+    const variantCollided = group.variants.some(
+      (v) =>
+        typeof v.model.displayName === 'string' &&
+        v.model.displayName.trim() !== '' &&
+        v.fallbackLabel !== '' &&
+        v.fallbackLabel !== v.model.displayName.trim(),
+    );
+    let groupDisplayName = rawBaseName;
+    if (usedGroupLabels.has(groupDisplayName) || variantCollided) {
+      groupDisplayName = `${rawBaseName} (Custom)`;
+      if (usedGroupLabels.has(groupDisplayName) && group.variants[0]?.nameBase) {
+        groupDisplayName = `${rawBaseName} (${group.variants[0].nameBase})`;
+      }
+      let suffix = 2;
+      while (usedGroupLabels.has(groupDisplayName)) {
+        groupDisplayName = `${rawBaseName} (Custom #${suffix++})`;
+      }
+    }
+    usedGroupLabels.add(groupDisplayName);
+
     // Sort variants: high/xhigh first so that the default option picked by the UI is high
     const effortOrder = ['xhigh', 'high', 'medium', 'low', 'minimal', 'none'];
     const sortedVariants = [...group.variants].sort((a, b) => {
@@ -259,7 +461,7 @@ export function mergeCloudCodeCatalog(upstream: unknown, entries: CatalogEntry[]
     });
 
     customGroupedModels[baseSlug] = {
-      displayName: group.baseDisplayName,
+      displayName: groupDisplayName,
       // protojson maps snake_case and camelCase spellings below to ONE field;
       // emitting both makes the language server fail with a duplicate field
       // parse error on supported_thinking_levels. Keep camelCase only.
@@ -285,21 +487,21 @@ export function mergeCloudCodeCatalog(upstream: unknown, entries: CatalogEntry[]
     // Base model entry
     extraEntries.push({
       slug: baseSlug,
-      model: defaultVariant.entry.model,
-      mapEntry: { ...defaultVariant.entry.mapEntry, displayName: group.baseDisplayName },
-      listEntry: { ...defaultVariant.entry.listEntry, name: 'models/' + baseSlug, displayName: group.baseDisplayName },
+      model: defaultVariant.item.model,
+      mapEntry: { ...defaultVariant.item.mapEntry, displayName: groupDisplayName },
+      listEntry: { ...defaultVariant.item.listEntry, name: 'models/' + baseSlug, displayName: groupDisplayName },
     });
 
     // Variant entries under baseSlug-effort
     for (const v of group.variants) {
       extraEntries.push({
         slug: v.variantSlug,
-        model: v.entry.model,
-        mapEntry: { ...v.entry.mapEntry, displayName: `${group.baseDisplayName} (${v.effort})` },
+        model: v.item.model,
+        mapEntry: { ...v.item.mapEntry, displayName: `${groupDisplayName} (${v.effort})` },
         listEntry: {
-          ...v.entry.listEntry,
+          ...v.item.listEntry,
           name: 'models/' + v.variantSlug,
-          displayName: `${group.baseDisplayName} (${v.effort})`,
+          displayName: `${groupDisplayName} (${v.effort})`,
         },
       });
     }
@@ -311,7 +513,11 @@ export function mergeCloudCodeCatalog(upstream: unknown, entries: CatalogEntry[]
     }
   }
 
-  const allEntries = [...entries, ...extraEntries];
+  const dedupedBySlug = new Map<string, CatalogEntry>();
+  for (const entry of [...entries, ...extraEntries]) {
+    dedupedBySlug.set(entry.slug, entry);
+  }
+  const allEntries = [...dedupedBySlug.values()];
 
   let merged = false;
   for (const key of ['models', 'availableModels', 'available_models']) {

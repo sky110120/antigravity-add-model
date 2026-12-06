@@ -144,6 +144,7 @@ function modelIdentities(models, upstream) {
 }
 function matchCustomModel(models, ...selectors) {
     const identities = modelIdentities(models);
+    const groupedVariants = (0, modelCatalog_1.resolveGroupedCatalogVariants)(models);
     // Named aliases remain available even when the finite native enum pool is exhausted.
     for (const selector of selectors) {
         if (typeof selector !== 'string')
@@ -155,20 +156,13 @@ function matchCustomModel(models, ...selectors) {
         const named = models.find((model) => identities.get(model.name)?.catalogId === clean || (0, modelCatalog_1.localModelSlug)(model) === clean);
         if (named)
             return named;
-        const variantMatch = models.find((model) => {
-            const match = (model.displayName || '').match(/^(.*?)\s*\((low|medium|high|xhigh|minimal|none)\)$/i) ||
-                (model.name || '').match(/^(.*?)-(low|medium|high|xhigh)$/i);
-            const base = match ? match[1].trim() : model.externalModelName || '';
-            const effort = (model.reasoningEffort || (match ? match[2] : '')).toLowerCase();
-            const baseSlug = 'custom-' + (0, modelCatalog_1.slugPart)(base);
-            if (clean === `${baseSlug}-${effort}`)
-                return true;
-            if (clean === baseSlug && (effort === 'high' || !effort))
-                return true;
-            return false;
-        });
-        if (variantMatch)
-            return variantMatch;
+        const grouped = groupedVariants.get(clean);
+        if (grouped)
+            return grouped;
+        // Accept legacy double-prefixed slugs (`custom-custom-*`) cached by prior sessions only when unambiguous.
+        const legacyDouble = models.filter((model) => (0, modelCatalog_1.legacyDoubleCustomSlugs)(model).includes(clean));
+        if (legacyDouble.length === 1)
+            return legacyDouble[0];
     }
     return models.find((model) => {
         const identity = identities.get(model.name);
