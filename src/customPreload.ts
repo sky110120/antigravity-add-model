@@ -1727,6 +1727,7 @@ function initCustomPreload(): void {
         'agy-api-format',
         [
           ['openai', 'OpenAI compatible'],
+          ['responses', 'OpenAI Responses'],
           ['anthropic', 'Anthropic Messages'],
           ['google', 'Google Gemini'],
         ],
